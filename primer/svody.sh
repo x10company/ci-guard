@@ -39,8 +39,18 @@ neyasno=0
 # Разбираем JSON разбором, а не sed-диапазоном до "]": на однострочном файле
 # диапазон не кончается там, где кончается запись плагина, и head -1 отдаёт
 # ЧУЖУЮ версию — молча, без ошибки. Поймано направлением 11.09.2026.
-PY=$(command -v python3 || command -v python) || {
-  echo "  нет python — разобрать список установленных плагинов нечем"; exit 2; }
+# Имени мало, питон пробуем запуском: на Windows имя python3 занимает заглушка
+# Microsoft Store, она печатает «Python» и выходит с кодом 49 (ci-guard v1.0.7).
+PY=""
+for imya in python3 python py; do
+  put="$(command -v "$imya")" || continue
+  if "$put" -c 'import sys; sys.exit(sys.version_info[0] != 3)' </dev/null >/dev/null 2>&1; then
+    PY="$put"
+    break
+  fi
+done
+[ -n "$PY" ] || {
+  echo "  нет рабочего python 3 — разобрать список установленных плагинов нечем"; exit 2; }
 
 # Читает version из plugin.json, переданного ДОВОДОМ, а не вводом:
 # стандартный ввод у питона занят самим текстом программы.
