@@ -110,6 +110,11 @@ PATTERNS = [
     ("ключ OpenAI",         re.compile(r"\bsk-[A-Za-z0-9]{32,}\b")),
     ("токен GitHub",        re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b")),
     ("токен GitHub (pat)",  re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b")),
+    # Личный токен Asana: 2/<номер>/<номер>:<32 hex>, прежний вид — 1/<номер>:<32 hex>.
+    # Имя слева может быть любым, а сам токен без заглавных: ни HEXKEY, ни
+    # pohozhe_na_klyuch его не признают. Не видел его и gitleaks (29.12.2026).
+    ("токен Asana",         re.compile(
+        r"(?<![A-Za-z0-9_])(?:2/[0-9]{5,20}/[0-9]{5,20}|1/[0-9]{5,20}):[A-Fa-f0-9]{32}(?![A-Za-z0-9])")),
     # Логин с паролем внутри адреса: socks5://login:pass@host:port.
     #
     # Зачем отдельным правилом. 18.09.2026 страж назвал «чисто» двенадцать
@@ -164,6 +169,51 @@ HEXKEY = re.compile(
     \b [^\n]{0,20} ['"] ([a-f0-9]{32,64}) ['"]
     """
 )
+
+# hex-ключ у имени, где говорящее слово — часть имени: ClientSecret, SecretKey.
+#
+# Зачем отдельно от HEXKEY. Тот требует не-букву перед словом и границу после:
+# в ClientSecret перед Secret стоит «t», в SecretKey после Secret — «K».
+# KAVYCHKI имя видит, но значение отдаёт pohozhe_na_klyuch, а 32 hex без
+# заглавных она ключом не считает. 29.12.2026 мимо прошло свойство C#
+# `ClientSecret { get; set; } = "…"` и то же имя в JSON.
+#
+# Между именем и значением допускаем закрывающую кавычку имени (json, словарь,
+# config["X"]; в том числе \" и "" внутри строки), блок { get; set; } и до 30
+# знаков без кавычек и точек с запятой. Кавычка в промежутке значила бы, что
+# значение принадлежит другому имени: "tokenType": "x", "hash": "…".
+#
+# Чего не видит: значение без кавычек (yaml, <ClientSecret>…</ClientSecret>),
+# значение на следующей строке, hex другой длины, чем 32–64.
+HEX_V_IMENI = re.compile(
+    r"""(?ix)
+    (?<![A-Za-z0-9_-])
+    (?P<name> [A-Za-z0-9_-]*
+              (?: secret | token | password | passwd | pwd
+                | (?: api | auth | access | private ) [_-]? key )
+              [A-Za-z0-9_-]* )
+    (?![A-Za-z0-9_-])
+    (?: \\? ['"] ){0,2}
+    (?: \s* \{ [^{}'"\n]{0,60} \} )?
+    [^'";\n]{0,30}
+    (?: ['"] ){1,2} (?P<val> [a-f0-9]{32,64} ) \\? ['"]
+    """)
+# Имя говорит, что в значении не секрет, а отпечаток или номер: TokenHash,
+# token_id, PublicKeyToken. Каждое слово здесь — дыра: добавлять только по случаю.
+# Id — с учётом регистра и границы, иначе API_KEY_ANDROID кончается на «ID».
+HEX_NE_SEKRET = re.compile(
+    r"(?i:cache|sort|idempot|public)"
+    r"|(?i:hash|md5|sha[0-9]*|checksum|digest|fingerprint|etag)$"
+    r"|(?:[a-z0-9]I[dD]|[_-][iI][dD])$")
+
+
+def hex_v_imeni(line):
+    """(имя, значение) для hex-ключа у имени вида ClientSecret, или None."""
+    for m in HEX_V_IMENI.finditer(line):
+        if not HEX_NE_SEKRET.search(m.group("name")):
+            return m.group("name"), m.group("val")
+    return None
+
 
 # Строка «имя=значение», где имя ЛЮБОЕ, а значение выглядит случайным.
 #
@@ -760,6 +810,10 @@ def check_file(rel, findings, prochitano=None):
         if m:
             findings.append((rel, n, "ключ в переменной с говорящим именем",
                              m.group(1)[:8] + "…"))
+        else:
+            para = None if svoy else hex_v_imeni(line)
+            if para:
+                findings.append((rel, n, "hex-ключ у " + para[0], para[1][:6] + "…"))
         m = None if svoy else KAVYCHKI.search(line)
         # `cachekey`, `sortkey` и подобные содержат KEY, но секретом не являются.
         if m and not re.search(r"(?i)cache|sort|idempot", m.group("name")) and pohozhe_na_klyuch(m.group("val")):
@@ -817,6 +871,8 @@ def check_file(rel, findings, prochitano=None):
 # Поэтому пробы лежат здесь, рядом с образцами, и правятся вместе с ними.
 # Проба кладётся настоящим файлом в репозиторий и удаляется сразу: так
 # проверяется весь путь, включая обработку расширений и список исключений.
+_HEX32 = "9f2c4e7a1b8d0f63" + "5a0e7c3b9d164f82"
+
 PROBY = [
     # Каждая проба склеена из кусков: собранная строка настоящая по форме,
     # но в самом файле её нет, иначе страж ругался бы на собственный исходник.
@@ -892,6 +948,36 @@ PROBY = [
      "mysql" + " -u app -p'" + "Password2024" + "' shop"),
     ("пароль в mysql: фраза без цифр", "_proba.md",
      "mysql" + " -u app -p'" + "compass-river-tango-harbor" + "' shop"),
+    # 32 hex у имени, где говорящее слово слито с соседним (29.12.2026).
+    ("hex: свойство C#", "_proba.cs",
+     "public string Client" + 'Secret { get; set; } = "' + _HEX32 + '";'),
+    ("hex: свойство C#, private set", "_proba.cs",
+     "public string Access" + 'Token { get; private set; } = "' + _HEX32 + '";'),
+    ("hex: ClientSecret в JSON", "_proba.json",
+     '  "Client' + 'Secret": "' + _HEX32 + '",'),
+    ("hex: SecretKey, слово в начале", "_proba.json",
+     '  "Secret' + 'Key": "' + _HEX32 + '"'),
+    ("hex: пара в словаре C#", "_proba.cs",
+     '{ "client' + 'Secret", "' + _HEX32 + '" },'),
+    ('hex: config["…"] =', "_proba.cs",
+     'config["Client' + 'Secret"] = "' + _HEX32 + '";'),
+    ("hex: json внутри строки C#", "_proba.cs",
+     'var s = "{\\"client' + 'Secret\\":\\"' + _HEX32 + '\\"}";'),
+    ("hex: заглавными", "_proba.cs",
+     "string Client" + 'Secret = "' + _HEX32.upper() + '";'),
+    # Имя кончается на «ID», но это не номер: исключение Id не должно его гасить.
+    ("hex: API_KEY_ANDROID", "_proba.py",
+     "API_KEY_" + 'ANDROID = "' + _HEX32 + '"'),
+    # Первое имя в строке исключено, второе — нет: искать надо все.
+    ("hex: секрет после TokenId", "_proba.json",
+     '{"Token' + 'Id": "' + _HEX32 + '", "Client' + 'Secret": "' + _HEX32 + '"}'),
+    # Имена нарочно не говорящие: ловить обязан образец токена, а не правило имени.
+    ("токен Asana в C#", "_proba.cs",
+     'var pat = "' + "2/" + "1209384756102938/1209384756555111" + ":" + _HEX32 + '";'),
+    ("токен Asana в JSON", "_proba.json",
+     '  "Asana": "' + "2/" + "1209384756102938/1209384756555111" + ":" + _HEX32 + '"'),
+    ("токен Asana, прежний вид", "_proba.cs",
+     'var pat = "' + "1/" + "1209384756102938" + ":" + _HEX32 + '";'),
 ]
 
 
@@ -968,6 +1054,41 @@ PROBY_MYSQL_TIHIE = [
     ("mysql: слово через дефис", "правило mysql-parol-v-komande, а у cc ключ -pedantic/-preserve"),
     ("mysql: пакет mysql-client", "apt-get install mysql-client -preserve-env"),
     ("mysql: пояснение вместо пароля", "mysql -u root -p'" + chr(1055) + "ароль от базы — в 1Password' shop"),
+]
+
+# Строки с hex, на которых страж обязан молчать ЦЕЛИКОМ: идут через check_file,
+# всеми правилами разом. Имя файла значит: от расширения зависят правила.
+_SHA40 = _HEX32 + "7b1d9e04"
+PROBY_FAYL_TIHIE = [
+    ("хеш коммита", "_tiho.json", '  "commit": "' + _SHA40 + '",'),
+    ("хеш коммита в C#", "_tiho.cs", 'public string Revision { get; set; } = "' + _SHA40 + '";'),
+    ("md5 без говорящего имени", "_tiho.json", '  "md5": "' + _HEX32 + '",'),
+    ("GUID у ClientSecretId", "_tiho.json",
+     '  "ClientSecretId": "9f2c4e7a-1b8d-0f63-5a0e-7c3b9d164f82",'),
+    ("GUID у TokenEndpoint", "_tiho.cs",
+     'public string TokenEndpoint { get; set; } = "9f2c4e7a-1b8d-0f63-5a0e-7c3b9d164f82";'),
+    ("sha512 в package-lock.json", "_tiho.json",
+     '      "integrity": "sha512-' + _HEX32 + _HEX32 + '==",'),
+    ("sha512 в packages.lock.json", "_tiho.json",
+     '        "contentHash": "' + _HEX32 + _HEX32 + '",'),
+    ("пакет с token в имени и sha", "_tiho.json",
+     '    "js-tokens": { "version": "4.0.0", "sha256": "' + _HEX32 + _HEX32 + '" },'),
+    ("идентификатор 1Password", "_tiho.json",
+     '  "ClientSecret": "' + "b3bxsvbhif3id7jezl5rhmacvq" + '",'),
+    ("ClientSecret по адресу op://", "_tiho.cs",
+     'public string ClientSecret { get; set; } = "op://' + 'Sejf/Asana/client_secret";'),
+    ("ClientSecret пустой", "_tiho.cs", 'public string ClientSecret { get; set; } = "";'),
+    ("TokenHash", "_tiho.cs", 'public string TokenHash { get; set; } = "' + _HEX32 + '";'),
+    ("token_id", "_tiho.json", '  "token_id": "' + _HEX32 + '",'),
+    ("cacheTokenKey", "_tiho.js", 'const cacheTokenKey = "' + _HEX32 + '";'),
+    ("PublicKeyToken", "_tiho.cs", 'var publicKeyToken = "' + _HEX32 + '";'),
+    ("hex у другого имени в строке", "_tiho.json",
+     '{"tokenType": "x", "etag": "' + _HEX32 + '"}'),
+    ("hex в следующем операторе", "_tiho.cs",
+     'Save(botTokens); var etag = "' + _HEX32 + '";'),
+    ("ссылка на задачу Asana", "_tiho.cs",
+     'var url = "https://app.asana.com/0/1209384756102938/1209384756555111";'),
+    ("дата и md5 через двоеточие", "_tiho.json", '  "k": "12/29/2026:' + _HEX32 + '",'),
 ]
 
 
@@ -1080,6 +1201,23 @@ def samoproverka():
         if not molchit:
             provaleno.append(imya + " (ругается зря)")
 
+    for nomer, (imya, fayl, stroka) in enumerate(PROBY_FAYL_TIHIE, 1):
+        provereno += 1
+        koren_imeni, rasshirenie = os.path.splitext(fayl)
+        fayl = "%s%d%s" % (koren_imeni, nomer, rasshirenie)
+        polnyy = os.path.join(REPO, fayl)
+        io.open(polnyy, "w", encoding="utf-8", newline="").write(stroka + chr(10))
+        findings, prochitano = [], set()
+        try:
+            check_file(fayl, findings, prochitano)
+        finally:
+            os.remove(polnyy)
+        # Непрочитанная проба молчит по другой причине — это не «молчит».
+        itog = "РУГАЕТСЯ ЗРЯ" if findings else "молчит" if prochitano else "НЕ ПРОЧИТАНА"
+        print("  %-38s %s" % (imya, itog))
+        if itog != "молчит":
+            provaleno.append("%s (%s)" % (imya, itog.lower()))
+
     # Перечисление: доходит ли до стража файл с именем вне ASCII.
     doshlo = proba_imya_ne_ascii()
     provereno += 1
@@ -1089,7 +1227,7 @@ def samoproverka():
         provaleno.append("трудное имя (файл не попадает в обход)")
 
     vsego = (len(PROBY) + len(PROBY_TIHIE) + len(PROBY_TIHIE_NAOBOROT)
-             + len(PROBY_MYSQL_TIHIE) + 1)
+             + len(PROBY_MYSQL_TIHIE) + len(PROBY_FAYL_TIHIE) + 1)
     if provereno != vsego:
         provaleno.append("выполнено проб %d из %d — часть выпала из прогона" % (provereno, vsego))
     print()
