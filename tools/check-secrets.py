@@ -114,7 +114,8 @@ PATTERNS = [
     # Имя слева может быть любым, а сам токен без заглавных: ни HEXKEY, ни
     # pohozhe_na_klyuch его не признают. Не видел его и gitleaks (29.12.2026).
     ("токен Asana",         re.compile(
-        r"(?<![A-Za-z0-9_])(?:2/[0-9]{5,20}/[0-9]{5,20}|1/[0-9]{5,20}):[A-Fa-f0-9]{32}(?![A-Za-z0-9])")),
+        # После \n, \r, \t внутри строки буква — часть экранирования, а не слова.
+        r"(?:(?<![A-Za-z0-9_])|(?<=\\[nrt]))(?:2/[0-9]{5,20}/[0-9]{5,20}|1/[0-9]{5,20}):[A-Fa-f0-9]{32}(?![A-Za-z0-9])")),
     # Логин с паролем внутри адреса: socks5://login:pass@host:port.
     #
     # Зачем отдельным правилом. 18.09.2026 страж назвал «чисто» двенадцать
@@ -180,11 +181,20 @@ HEXKEY = re.compile(
 #
 # Между именем и значением допускаем закрывающую кавычку имени (json, словарь,
 # config["X"]; в том числе \" и "" внутри строки), блок { get; set; } и до 30
-# знаков без кавычек и точек с запятой. Кавычка в промежутке значила бы, что
-# значение принадлежит другому имени: "tokenType": "x", "hash": "…".
+# знаков без кавычек, запятых и точек с запятой: за любым из них значение уже
+# принадлежит другому имени ("tokenType": "x", "hash": "…"; max_tokens=512,
+# revision="…"). Запятую допускаем только сразу за кавычкой имени — это пара
+# словаря { "clientSecret", "…" }.
 #
-# Чего не видит: значение без кавычек (yaml, <ClientSecret>…</ClientSecret>),
-# значение на следующей строке, hex другой длины, чем 32–64.
+# Чего не видит:
+# - значение без кавычек (yaml, <ClientSecret>…</ClientSecret>), в обратных
+#   кавычках, в """…""", на следующей строке, hex другой длины, чем 32–64;
+# - имя и значение в разных полях: {"name": "ClientSecret", "value": "…"};
+# - имена без слова из списка: SigningKey, AppKey, EncryptionKey;
+# - запасное значение после process.env.X и GetEnvironmentVariable("X"): такую
+#   строку целиком гасит ALLOW.
+# Где шумит: хеш в кавычках в пределах 30 знаков от говорящего имени —
+# TokenRevision = "…", expect(hashPassword(pw)).toBe("…").
 HEX_V_IMENI = re.compile(
     r"""(?ix)
     (?<![A-Za-z0-9_-])
@@ -195,7 +205,7 @@ HEX_V_IMENI = re.compile(
     (?![A-Za-z0-9_-])
     (?: \\? ['"] ){0,2}
     (?: \s* \{ [^{}'"\n]{0,60} \} )?
-    [^'";\n]{0,30}
+    (?: (?<=['"]) \s* , \s* | [^'",;\n]{0,30} )
     (?: ['"] ){1,2} (?P<val> [a-f0-9]{32,64} ) \\? ['"]
     """)
 # Имя говорит, что в значении не секрет, а отпечаток или номер: TokenHash,
@@ -209,9 +219,13 @@ HEX_NE_SEKRET = re.compile(
 
 def hex_v_imeni(line):
     """(имя, значение) для hex-ключа у имени вида ClientSecret, или None."""
-    for m in HEX_V_IMENI.finditer(line):
+    m = HEX_V_IMENI.search(line)
+    while m:
         if not HEX_NE_SEKRET.search(m.group("name")):
             return m.group("name"), m.group("val")
+        # Дальше ищем от конца ИМЕНИ, а не совпадения: иначе исключённое имя
+        # унесло бы с собой следующее вместе с его значением.
+        m = HEX_V_IMENI.search(line, m.end("name"))
     return None
 
 
@@ -971,11 +985,21 @@ PROBY = [
     # Первое имя в строке исключено, второе — нет: искать надо все.
     ("hex: секрет после TokenId", "_proba.json",
      '{"Token' + 'Id": "' + _HEX32 + '", "Client' + 'Secret": "' + _HEX32 + '"}'),
+    ("hex: секрет после tokenId без кавычек", "_proba.cs",
+     'var c = new Cfg(tokenId: id, client' + 'Secret: "' + _HEX32 + '");'),
+    ("hex: секрет рядом с tokenId", "_proba.cs",
+     "var x = token" + "Id ?? client" + 'Secret ?? "' + _HEX32 + '";'),
+    ("hex: 64 знака", "_proba.json",
+     '  "Client' + 'Secret": "' + _HEX32 * 2 + '"'),
+    ("hex: тип между именем и значением", "_proba.ts",
+     "const client" + 'Secret: string | undefined = "' + _HEX32 + '";'),
     # Имена нарочно не говорящие: ловить обязан образец токена, а не правило имени.
     ("токен Asana в C#", "_proba.cs",
      'var pat = "' + "2/" + "1209384756102938/1209384756555111" + ":" + _HEX32 + '";'),
     ("токен Asana в JSON", "_proba.json",
      '  "Asana": "' + "2/" + "1209384756102938/1209384756555111" + ":" + _HEX32 + '"'),
+    ("токен Asana после \\n в строке", "_proba.cs",
+     'var s = "pat:' + chr(92) + "n2/" + "1209384756102938/1209384756555111" + ":" + _HEX32 + '";'),
     ("токен Asana, прежний вид", "_proba.cs",
      'var pat = "' + "1/" + "1209384756102938" + ":" + _HEX32 + '";'),
 ]
@@ -994,7 +1018,7 @@ PROBY_TIHIE = [
     ("адрес 1Password",
      "op://" + "Keitaro (админка) | IM EK GG RI" + "/Keitaro API/credential"),
     ("адрес 1Password по идентификаторам",
-     "op://" + "b3bxsvbhif3id7jezl5rhmacvq" + "/5h4gm2iaczcliaqficdpoufspm/hostname"),
+     "op://" + "kq7wz2mfx4ravn3tjc6ypeu5hd" + "/m3xq8dtu5bwz1hkc6ns9rjyfga/hostname"),
     ("адрес 1Password с разделом",
      "op://" + "Sejf/Zapis/Razdel/credential"),
 ]
@@ -1059,14 +1083,17 @@ PROBY_MYSQL_TIHIE = [
 # Строки с hex, на которых страж обязан молчать ЦЕЛИКОМ: идут через check_file,
 # всеми правилами разом. Имя файла значит: от расширения зависят правила.
 _SHA40 = _HEX32 + "7b1d9e04"
+# Склеено и здесь: целый GUID у говорящего имени gitleaks считает ключом, а он
+# читает этот файл в каждом репозитории, где идёт проход (.ci-guard).
+_GUID = "-".join(("9f2c4e7a", "1b8d", "0f63", "5a0e", "7c3b9d164f82"))
 PROBY_FAYL_TIHIE = [
     ("хеш коммита", "_tiho.json", '  "commit": "' + _SHA40 + '",'),
     ("хеш коммита в C#", "_tiho.cs", 'public string Revision { get; set; } = "' + _SHA40 + '";'),
     ("md5 без говорящего имени", "_tiho.json", '  "md5": "' + _HEX32 + '",'),
     ("GUID у ClientSecretId", "_tiho.json",
-     '  "ClientSecretId": "9f2c4e7a-1b8d-0f63-5a0e-7c3b9d164f82",'),
+     '  "Client' + 'SecretId": "' + _GUID + '",'),
     ("GUID у TokenEndpoint", "_tiho.cs",
-     'public string TokenEndpoint { get; set; } = "9f2c4e7a-1b8d-0f63-5a0e-7c3b9d164f82";'),
+     "public string Token" + 'Endpoint { get; set; } = "' + _GUID + '";'),
     ("sha512 в package-lock.json", "_tiho.json",
      '      "integrity": "sha512-' + _HEX32 + _HEX32 + '==",'),
     ("sha512 в packages.lock.json", "_tiho.json",
@@ -1074,16 +1101,22 @@ PROBY_FAYL_TIHIE = [
     ("пакет с token в имени и sha", "_tiho.json",
      '    "js-tokens": { "version": "4.0.0", "sha256": "' + _HEX32 + _HEX32 + '" },'),
     ("идентификатор 1Password", "_tiho.json",
-     '  "ClientSecret": "' + "b3bxsvbhif3id7jezl5rhmacvq" + '",'),
+     '  "ClientSecret": "' + "kq7wz2mfx4ravn3tjc6ypeu5hd" + '",'),
     ("ClientSecret по адресу op://", "_tiho.cs",
      'public string ClientSecret { get; set; } = "op://' + 'Sejf/Asana/client_secret";'),
     ("ClientSecret пустой", "_tiho.cs", 'public string ClientSecret { get; set; } = "";'),
     ("TokenHash", "_tiho.cs", 'public string TokenHash { get; set; } = "' + _HEX32 + '";'),
     ("token_id", "_tiho.json", '  "token_id": "' + _HEX32 + '",'),
+    ("tokenId", "_tiho.cs", 'var tokenId = "' + _HEX32 + '";'),
+    ("sortToken", "_tiho.js", 'const sortToken = "' + _HEX32 + '";'),
+    ("idempotencyToken", "_tiho.js", 'const idempotencyToken = "' + _HEX32 + '";'),
+    ("хеш после max_tokens и запятой", "_tiho.py",
+     'load(m, max_tokens=512, revision="' + _SHA40 + '")'),
     ("cacheTokenKey", "_tiho.js", 'const cacheTokenKey = "' + _HEX32 + '";'),
     ("PublicKeyToken", "_tiho.cs", 'var publicKeyToken = "' + _HEX32 + '";'),
     ("hex у другого имени в строке", "_tiho.json",
      '{"tokenType": "x", "etag": "' + _HEX32 + '"}'),
+    ("hex у другого атрибута XML", "_tiho.xml", '<add token="x" hash="' + _HEX32 + '" />'),
     ("hex в следующем операторе", "_tiho.cs",
      'Save(botTokens); var etag = "' + _HEX32 + '";'),
     ("ссылка на задачу Asana", "_tiho.cs",
