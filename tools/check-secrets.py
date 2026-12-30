@@ -1116,7 +1116,7 @@ PROBY_FAYL_TIHIE = [
     ("PublicKeyToken", "_tiho.cs", 'var publicKeyToken = "' + _HEX32 + '";'),
     ("hex у другого имени в строке", "_tiho.json",
      '{"tokenType": "x", "etag": "' + _HEX32 + '"}'),
-    ("hex у другого атрибута XML", "_tiho.xml", '<add token="x" hash="' + _HEX32 + '" />'),
+    ("hex у другого атрибута XML", "_tiho.xml", '<add accessToken="x" hash="' + _HEX32 + '" />'),
     ("hex в следующем операторе", "_tiho.cs",
      'Save(botTokens); var etag = "' + _HEX32 + '";'),
     ("ссылка на задачу Asana", "_tiho.cs",
